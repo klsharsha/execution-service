@@ -1,16 +1,14 @@
 package com.compiler.dto;
 
-import jakarta.validation.constraints.NotBlank;
 import lombok.Data;
 
 @Data
 public class SubmissionRequest {
-
-    @NotBlank
-    private String language;
-
-    @NotBlank
     private String code;
-
-    private String input;
+    private String language;
+    private String input;     // <-- Add this back!
+    private String problemId;
+    private String userId;
+    private String username;
+    private String contestId;
 }

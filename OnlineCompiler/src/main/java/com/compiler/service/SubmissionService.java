@@ -23,14 +23,15 @@ public class SubmissionService {
 
     public SubmissionResponse submitCode(SubmissionRequest request) {
 
-        Submission submission = new Submission(
-                request.getLanguage(),
-                request.getCode(),
-                request.getInput(),
-                null,
-                "PENDING",
-                LocalDateTime.now()
-        );
+        Submission submission = new Submission();
+
+        submission.setLanguage(request.getLanguage());
+        submission.setCode(request.getCode());
+        submission.setInput(request.getInput());
+        submission.setOutput(null);
+        submission.setStatus("PENDING");
+        submission.setCreatedAt(LocalDateTime.now());
+        submission.setProblemId(request.getProblemId()); // 🔥 IMPORTANT
 
         Submission saved = repository.save(submission);
 

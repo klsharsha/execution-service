@@ -21,3 +21,9 @@ node_modules/
 
 # Docker volumes (never commit)
 mysql_data/
+/target/
+/*.jar
+.mvn/
+.idea/
+*.class
+.DS_Store

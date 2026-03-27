@@ -9,9 +9,14 @@ import org.springframework.web.bind.annotation.*;
 
 import java.time.LocalDateTime;
 
+/**
+ * REST Controller for managing code submissions.
+ * Handles the initial API request, persists data to MySQL, 
+ * and triggers the asynchronous execution flow via RabbitMQ.
+ */
 @RestController
-@RequestMapping("/api")
-@CrossOrigin(origins = "http://localhost:3000")
+@RequestMapping("/execute")
+@CrossOrigin(origins = "http://localhost:5173") // Connects to your React Frontend
 public class SubmissionController {
 
     private final SubmissionRepository repository;
@@ -23,33 +28,48 @@ public class SubmissionController {
         this.producer = producer;
     }
 
-    // ✅ FIXED SUBMIT ENDPOINT
+    /**
+     * Receives a code submission request.
+     * Maps DTO fields to the Entity, saves to DB, and sends ID to Task Queue.
+     */
     @PostMapping("/submit")
     public SubmissionResponse submit(@RequestBody SubmissionRequest request) {
+        // Initialize a new Submission Entity
+        Submission sub = new Submission();
+        
+        // 1. Map Core Execution Fields
+        sub.setLanguage(request.getLanguage());
+        sub.setCode(request.getCode());
+        sub.setProblemId(request.getProblemId());
+        sub.setInput(request.getInput());
 
-        Submission submission = new Submission();
-        submission.setLanguage(request.getLanguage());
-        submission.setCode(request.getCode());
-        submission.setInput(request.getInput());
-        submission.setStatus("PENDING");
-        submission.setCreatedAt(LocalDateTime.now());
+        // 2. Map Leaderboard & Auth Integration Fields
+        // These ensure the Kafka broadcast has user context
+        sub.setUserId(request.getUserId());
+        sub.setUsername(request.getUsername());
+        sub.setContestId(request.getContestId());
 
-        Submission saved = repository.save(submission);
+        // 3. Set System Metadata
+        sub.setStatus("PENDING");
+        sub.setCreatedAt(LocalDateTime.now());
 
-        // send to RabbitMQ
+        // 4. Persist to MySQL Database
+        Submission saved = repository.save(sub);
+
+        // 5. Trigger Asynchronous Worker (RabbitMQ)
+        // We only send the ID to keep the message payload lightweight
         producer.send(saved.getId());
 
-        SubmissionResponse response = new SubmissionResponse();
-        response.setSubmissionId(saved.getId());
-        response.setStatus(saved.getStatus());
-
-        return response;
+        // 6. Immediate Response to Client (Polling starts now)
+        return new SubmissionResponse(saved.getId(), "PENDING");
     }
 
-    // ✅ POLLING ENDPOINT (UNCHANGED)
+    /**
+     * Polling Endpoint: Returns the current status and output of a submission.
+     */
     @GetMapping("/submissions/{id}")
     public Submission getSubmission(@PathVariable Long id) {
         return repository.findById(id)
-                .orElseThrow(() -> new RuntimeException("Submission not found"));
+                .orElseThrow(() -> new RuntimeException("Submission not found with ID: " + id));
     }
 }

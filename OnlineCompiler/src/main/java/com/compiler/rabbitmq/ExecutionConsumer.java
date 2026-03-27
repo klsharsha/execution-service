@@ -1,148 +1,243 @@
 package com.compiler.rabbitmq;
 
 import com.compiler.config.RabbitMQConfig;
+import com.compiler.dto.ResultEvent;
+import com.compiler.kafka.KafkaProducerService;
 import com.compiler.model.Submission;
+import com.compiler.model.TestCase;
 import com.compiler.repository.SubmissionRepository;
+import com.compiler.repository.TestCaseRepository;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
-import java.io.File;
-import java.io.FileWriter;
+import java.io.*;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.format.DateTimeFormatter;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 @Component
 public class ExecutionConsumer {
 
-    private final SubmissionRepository repository;
+    private final SubmissionRepository submissionRepository;
+    private final TestCaseRepository testCaseRepository;
+    private final KafkaProducerService kafkaProducer;
 
-    private static final int TIME_LIMIT_SECONDS = 2;
-    private static final String MEMORY_LIMIT = "128m";
+    // Maps to "submission-result" so Dharma's Leaderboard can hear it
+    @Value("${kafka.topic.result:submission-result}")
+    private String resultTopic;
 
-    public ExecutionConsumer(SubmissionRepository repository) {
-        this.repository = repository;
+    private static final int COMPILE_LIMIT = 10;
+    private static final String MEMORY_LIMIT = "256m";
+
+    public ExecutionConsumer(SubmissionRepository submissionRepository,
+                             TestCaseRepository testCaseRepository,
+                             KafkaProducerService kafkaProducer) {
+        this.submissionRepository = submissionRepository;
+        this.testCaseRepository = testCaseRepository;
+        this.kafkaProducer = kafkaProducer;
     }
 
     @RabbitListener(queues = RabbitMQConfig.EXECUTION_QUEUE)
     public void consume(Long submissionId) {
-
         Path tempDir = null;
+        Submission submission = null; // Declared outside try-block for safe error handling
 
         try {
-            Submission submission = repository.findById(submissionId)
-                    .orElseThrow();
+            submission = submissionRepository.findById(submissionId)
+                    .orElseThrow(() -> new RuntimeException("Submission not found in DB"));
 
-            submission.setStatus("RUNNING");
-            repository.save(submission);
+            tempDir = Files.createTempDirectory("exec-" + submissionId);
+            String language = submission.getLanguage().toUpperCase();
+            String imageName = getImageName(language);
 
-            // create temp working directory
-            tempDir = Files.createTempDirectory("exec-");
-
-            String language = submission.getLanguage();
+            // 1. Write Source Code
             String fileName = getSourceFileName(language);
-            String dockerImage = getDockerImage(language);
+            Files.writeString(tempDir.resolve(fileName), submission.getCode());
 
-            // write code to file
-            File codeFile = tempDir.resolve(fileName).toFile();
-            try (FileWriter writer = new FileWriter(codeFile)) {
-                writer.write(submission.getCode());
-            }
-
-            // docker execution command
-            ProcessBuilder pb = new ProcessBuilder(
-                    "docker", "run", "--rm", "-i",
-                    "--memory=" + MEMORY_LIMIT,
-                    "--memory-swap=" + MEMORY_LIMIT,
-                    "--pids-limit=64",
-                    "--network", "none",
-                    "-v", tempDir.toAbsolutePath() + ":/app",
-                    dockerImage
-            );
-
-
-            pb.redirectErrorStream(true);
-            Process process = pb.start();
-
-            // ✅ PASS INPUT TO STDIN
-            if (submission.getInput() != null && !submission.getInput().isBlank()) {
-                try (var stdin = process.getOutputStream()) {
-                    stdin.write((submission.getInput() + "\n").getBytes());
-                    stdin.flush();
+            // 2. Compilation Phase
+            if (isCompiledLanguage(language)) {
+                ExecutionResult compileRes = runInDocker(tempDir, imageName, getCompileCmd(language), null, COMPILE_LIMIT);
+                if (compileRes.getExitCode() != 0) {
+                    sendKafkaResult(submission, "COMPILATION_ERROR", compileRes.getOutput());
+                    return;
                 }
             }
 
+            // 3. Execution Phase (Test Case Loop)
+            List<TestCase> testCases = testCaseRepository.findByProblemId(submission.getProblemId());
+            int timeLimit = language.equals("PYTHON") ? 5 : 2;
 
-            // wait with time limit
-            boolean finished = process.waitFor(TIME_LIMIT_SECONDS, TimeUnit.SECONDS);
+            for (TestCase tc : testCases) {
+                ExecutionResult result = runInDocker(tempDir, imageName, getRunCmd(language), tc.getInput(), timeLimit);
 
-            if (!finished) {
-                process.destroyForcibly();
-                submission.setStatus("TIME_LIMIT_EXCEEDED");
-                submission.setOutput("Execution exceeded time limit");
-                repository.save(submission);
-                return;
+                if (result.isTle()) {
+                    sendKafkaResult(submission, "TIME_LIMIT_EXCEEDED", "Time Limit Exceeded");
+                    return;
+                }
+
+                if (result.getExitCode() != 0) {
+                    sendKafkaResult(submission, "RUNTIME_ERROR", result.getOutput());
+                    return;
+                }
+
+                if (!compareOutputs(tc.getExpectedOutput(), result.getOutput())) {
+                    sendKafkaResult(submission, "WRONG_ANSWER", "Expected: " + tc.getExpectedOutput() + "\nActual: " + result.getOutput());
+                    return;
+                }
             }
 
-            int exitCode = process.exitValue();
-            String output = new String(process.getInputStream().readAllBytes());
-
-            // ---------- RESULT CLASSIFICATION ----------
-
-            if (exitCode == 0) {
-                submission.setStatus("SUCCESS");
-                submission.setOutput(output);
-
-            } else if (exitCode == 137) {
-                submission.setStatus("MEMORY_LIMIT_EXCEEDED");
-                submission.setOutput("Killed (Memory limit exceeded)");
-
-            } else if (exitCode == 139) {
-                submission.setStatus("RUNTIME_ERROR");
-                submission.setOutput("Segmentation fault");
-
-            } else {
-                submission.setStatus("RUNTIME_ERROR");
-                submission.setOutput(output.isBlank() ? "Runtime error" : output);
-            }
-
-            repository.save(submission);
+            // If we reach here, everything passed!
+            sendKafkaResult(submission, "ACCEPTED", "All Test Cases Passed");
 
         } catch (Exception e) {
-            e.printStackTrace();
-        } finally {
-            // cleanup temp directory
-            if (tempDir != null) {
-                try {
-                    Files.walk(tempDir)
-                            .map(Path::toFile)
-                            .forEach(File::delete);
-                } catch (Exception ignored) {}
+            // Safe Error Handling: Preserve user data if we successfully fetched it before the crash
+            if (submission != null) {
+                sendKafkaResult(submission, "SYSTEM_ERROR", e.getMessage());
+            } else {
+                // We crashed trying to talk to the DB itself. Create a dummy to avoid NullPointerExceptions.
+                Submission errorSub = new Submission();
+                errorSub.setId(submissionId);
+                sendKafkaResult(errorSub, "SYSTEM_ERROR", "Failed to fetch submission: " + e.getMessage());
             }
+        } finally {
+            cleanup(tempDir);
         }
     }
 
-    // ---------------- HELPERS ----------------
+    // --- HELPER: Formats the 9-Field Payload for the Frontend and Leaderboard ---
+    private void sendKafkaResult(Submission submission, String internalStatus, String output) {
+        
+        // Map to Dharma's strict Codeforces Verdicts ("AC" or "WA")
+        String verdict = internalStatus.equals("ACCEPTED") ? "AC" : "WA";
+        
+        // Format the timestamp to ISO-8601 safely
+        String submittedAt = submission.getCreatedAt() != null 
+                ? submission.getCreatedAt().format(DateTimeFormatter.ISO_DATE_TIME) 
+                : "";
 
-    private String getDockerImage(String language) {
-        return switch (language.toUpperCase()) {
+        // Build the bridge payload
+        ResultEvent event = new ResultEvent(
+                String.valueOf(submission.getId()),
+                submission.getUserId(),
+                submission.getUsername(),
+                submission.getContestId(),
+                submission.getProblemId(),
+                verdict,         // For Leaderboard ("AC"/"WA")
+                internalStatus,  // For Frontend ("ACCEPTED", "COMPILE_ERROR", etc.)
+                output,          // For Frontend (Stack traces, diffs)
+                submittedAt
+        );
+
+        // Broadcast to the Event Bus
+        kafkaProducer.send(resultTopic, event);
+        
+        System.out.println("🚀 Kafka Broadcast [Topic: " + resultTopic + "] -> " + 
+                           "User: " + event.getUsername() + 
+                           " | Verdict: " + event.getVerdict() + 
+                           " | Status: " + event.getStatus());
+    }
+
+    // --- DOCKER SANDBOX EXECUTION ---
+    private ExecutionResult runInDocker(Path tempDir, String imageName, String shellCommand, String input, int timeoutSeconds) throws Exception {
+        ProcessBuilder pb = new ProcessBuilder(
+                "docker", "run", "--rm", "-i",
+                "--network", "none",
+                "--memory=" + MEMORY_LIMIT,
+                "-v", tempDir.toAbsolutePath() + ":/app",
+                "-w", "/app",
+                imageName,
+                "sh", "-c", shellCommand
+        );
+
+        pb.redirectErrorStream(true);
+        Process process = pb.start();
+
+        if (input != null && !input.isEmpty()) {
+            try (OutputStream os = process.getOutputStream()) {
+                os.write(input.getBytes());
+                os.flush();
+            }
+        }
+
+        boolean finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
+
+        if (!finished) {
+            process.destroyForcibly();
+            return new ExecutionResult(1, "TLE", true);
+        }
+
+        String output = readProcessOutput(process);
+        return new ExecutionResult(process.exitValue(), output, false);
+    }
+
+    // --- DYNAMIC RUNNER MAPPINGS ---
+    private String getImageName(String lang) {
+        return switch (lang) {
             case "JAVA" -> "java-runner";
             case "PYTHON" -> "python-runner";
-            case "C" -> "c-runner";
-            case "CPP" -> "cpp-runner";
-            case "JAVASCRIPT" -> "js-runner";
-            default -> throw new RuntimeException("Unsupported language: " + language);
+            case "CPP", "C" -> "cpp-runner";
+            default -> throw new IllegalArgumentException("No runner mapped for: " + lang);
         };
     }
 
-    private String getSourceFileName(String language) {
-        return switch (language.toUpperCase()) {
+    private String getCompileCmd(String lang) {
+        return switch (lang) {
+            case "JAVA" -> "javac Main.java";
+            case "CPP" -> "g++ -O3 main.cpp -o main";
+            case "C" -> "gcc -O3 main.c -o main";
+            default -> "";
+        };
+    }
+
+    private String getRunCmd(String lang) {
+        return switch (lang) {
+            case "JAVA" -> "java Main";
+            case "PYTHON" -> "python3 main.py";
+            case "CPP", "C" -> "./main";
+            default -> "";
+        };
+    }
+
+    private String getSourceFileName(String lang) {
+        return switch (lang) {
             case "JAVA" -> "Main.java";
             case "PYTHON" -> "main.py";
-            case "C" -> "main.c";
             case "CPP" -> "main.cpp";
-            case "JAVASCRIPT" -> "main.js";
-            default -> throw new RuntimeException("Unsupported language: " + language);
+            case "C" -> "main.c";
+            default -> "main.txt";
         };
+    }
+
+    private boolean isCompiledLanguage(String lang) {
+        return List.of("JAVA", "CPP", "C").contains(lang);
+    }
+
+    private boolean compareOutputs(String expected, String actual) {
+        if (expected == null || actual == null) return false;
+        // Using trim() to safely ignore trailing newlines and carriage returns (\r)
+        return expected.trim().equals(actual.trim());
+    }
+
+    private String readProcessOutput(Process process) throws IOException {
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = reader.readLine()) != null) {
+                sb.append(line).append("\n");
+            }
+            return sb.toString().trim();
+        }
+    }
+
+    private void cleanup(Path tempDir) {
+        if (tempDir == null) return;
+        try {
+            Files.walk(tempDir)
+                 .sorted((a, b) -> b.compareTo(a))
+                 .forEach(p -> p.toFile().delete());
+        } catch (IOException ignored) {}
     }
 }
